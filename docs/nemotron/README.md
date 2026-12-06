@@ -105,6 +105,9 @@ an MTP attention window and FP8 attention.
 
 ## Build and run
 
+For systems that cannot keep the expert weights in a page-locked host arena, see
+[Prefill host staging](PREFILL_HOST_STAGING.md) for the optional file-mapped and CPU staging paths.
+
 ```
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build -j --target strata-nemotron
