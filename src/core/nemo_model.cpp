@@ -9,6 +9,7 @@
 #include "strata/kernels/nemo_moe.hpp"
 #include "strata/kernels/nemo_ops.hpp"
 #include "strata/kernels/nemo_tc.hpp"
+#include "expert_host_stage.hpp"
 
 #include <cuda_runtime.h>
 
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <memory>
 #include <thread>
 
 namespace strata::core {
@@ -433,6 +435,19 @@ struct NemoModel::Impl {
     // layer is planned the next one's non-resident experts are queued blindly (a chunk of >= blind_min rows uses
     // almost all of them).  A ring blob is free again once the group that read it has expanded it to BF16 (an event
     // on `st`); the copies wait for that, the compute waits for its group's copies (`pcopy`).
+    struct HostStage {
+        uint8_t* data = nullptr;
+        cudaEvent_t free_after = nullptr;
+        bool busy = false;
+    };
+    std::vector<HostStage> prefill_stage;
+    std::unique_ptr<ExpertHostStagePool> prefill_stage_pool;
+    size_t prefill_stage_next = 0;
+    const int prefill_host_workers = std::getenv("STRATA_NEMO_PREFILL_HOST_WORKERS")
+        ? std::max(0, std::min(32, std::atoi(std::getenv("STRATA_NEMO_PREFILL_HOST_WORKERS")))) : 0;
+    const int prefill_host_slots = std::getenv("STRATA_NEMO_PREFILL_HOST_SLOTS")
+        ? std::max(1, std::min(64, std::atoi(std::getenv("STRATA_NEMO_PREFILL_HOST_SLOTS")))) : 16;
+
     struct PItem {
         int32_t layer = 0, e = 0, ring = -1;   ///< ring = -1: an empty cache slot of the layer
         uint8_t* dst = nullptr;
@@ -490,7 +505,51 @@ struct NemoModel::Impl {
         pq_end[(size_t) lm] = pq.size();
     }
     /// Enqueue the planned copies before item `lim` (as far as the ring allows).
-    void pq_copy_until(size_t lim) {
+    cudaError_t pq_copy_until(size_t lim) {
+        if (prefill_stage_pool) {
+            struct Pending { size_t item, slot; };
+            std::vector<Pending> pending;
+            pending.reserve(prefill_stage.size());
+            while (pq_copied < pq.size() && pq_copied < lim) {
+                pending.clear();
+                size_t cursor = pq_copied;
+                while (cursor < pq.size() && cursor < lim && pending.size() < prefill_stage.size()) {
+                    PItem& it = pq[cursor];
+                    if (it.skip) { ++cursor; continue; }
+                    if (it.ring >= 0 && ring_busy[(size_t) it.ring]) break;
+                    if (it.ring >= 0) ring_busy[(size_t) it.ring] = 1;
+                    const size_t slot = prefill_stage_next++ % prefill_stage.size();
+                    HostStage& stage = prefill_stage[slot];
+                    if (stage.busy) {
+                        const cudaError_t status = cudaEventSynchronize(stage.free_after);
+                        if (status != cudaSuccess) return status;
+                    }
+                    const ExpertLayer& X = ex[(size_t) it.layer];
+                    prefill_stage_pool->submit(slot, X.up + (size_t) it.e * X.ub, (size_t) X.ub,
+                                               X.dn + (size_t) it.e * X.db, (size_t) X.db);
+                    pending.push_back({cursor, slot});
+                    ++cursor;
+                }
+                for (const Pending& job : pending) {
+                    prefill_stage_pool->wait(job.slot);
+                    PItem& it = pq[job.item];
+                    HostStage& stage = prefill_stage[job.slot];
+                    const ExpertLayer& X = ex[(size_t) it.layer];
+                    cudaError_t status = cudaSuccess;
+                    if (it.ring >= 0 && ring_rel[(size_t) it.ring] >= 0)
+                        status = cudaStreamWaitEvent(cst, pev[(size_t) ring_rel[(size_t) it.ring]], 0);
+                    if (status == cudaSuccess)
+                        status = cudaMemcpyAsync(it.dst, stage.data, (size_t) (X.ub + X.db), cudaMemcpyHostToDevice, cst);
+                    if (status == cudaSuccess) status = cudaEventRecord(stage.free_after, cst);
+                    if (status != cudaSuccess) return status;
+                    stage.busy = true;
+                    ++pq_copies;
+                }
+                if (cursor == pq_copied) break;
+                pq_copied = cursor;
+            }
+            return cudaSuccess;
+        }
         while (pq_copied < pq.size() && pq_copied < lim) {
             PItem& it = pq[pq_copied];
             if (!it.skip) {
@@ -507,6 +566,7 @@ struct NemoModel::Impl {
             }
             ++pq_copied;
         }
+        return cudaSuccess;
     }
     /// An item no row needs: not copied, or (copied already) its blob is free at once - the next copy into it is
     /// behind this one on `cst`.
@@ -888,6 +948,12 @@ NemoModel::~NemoModel() {
                          (unsigned long long) all[0], 100.0 * all[2] / all[1], 100.0 * all[3] / (all[0] * ((FF + 15) / 16)),
                          100.0 * all[4] / (all[0] * (FF / 64)));
     }
+    impl_->prefill_stage_pool.reset();
+    if (impl_->cst) cudaStreamSynchronize(impl_->cst);
+    for (auto& stage : impl_->prefill_stage) {
+        if (stage.free_after) cudaEventDestroy(stage.free_after);
+        if (stage.data) cudaFreeHost(stage.data);
+    }
     for (void* p : impl_->allocs) cudaFree(p);
     for (KvPages* l : impl_->kv_lists)
         for (size_t i = 0; i < l->k.size(); ++i) { cudaFree(l->k[i]); cudaFree(l->ks[i]); cudaFree(l->v[i]); }
@@ -1097,7 +1163,10 @@ bool NemoModel::load(const NemoOptions& opt, std::string& err) {
         size_t total = 0;
         for (const ExpertLayer& X : I.ex) total += (size_t) NE * (X.ub + X.db);
         uint8_t* arena = nullptr;
-        if (cudaMallocHost((void**) &arena, total) != cudaSuccess) {
+        if (Impl::env_on("STRATA_NEMO_MMAP_EXPERTS")) {
+            I.pinned = false;
+            std::fprintf(stderr, "strata-nemotron: using file-mapped expert weights\n");
+        } else if (cudaMallocHost((void**) &arena, total) != cudaSuccess) {
             cudaGetLastError();
             I.pinned = false;
             std::fprintf(stderr, "strata-nemotron: no page-locked arena for the experts (%.1f GiB): copies go through "
@@ -1351,6 +1420,21 @@ bool NemoModel::load(const NemoOptions& opt, std::string& err) {
         I.pev.resize((size_t) I.ring_n + 64);
         for (cudaEvent_t& e : I.pev) NCK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
         NCK(cudaEventCreateWithFlags(&I.pcopy, cudaEventDisableTiming));
+        if (I.prefill_host_workers > 0 && !I.pinned) {
+            I.prefill_stage.resize((size_t) I.prefill_host_slots);
+            std::vector<uint8_t*> buffers;
+            buffers.reserve(I.prefill_stage.size());
+            for (auto& stage : I.prefill_stage) {
+                NCK(cudaMallocHost((void**) &stage.data, (size_t) I.blob));
+                NCK(cudaEventCreateWithFlags(&stage.free_after, cudaEventDisableTiming));
+                buffers.push_back(stage.data);
+            }
+            I.prefill_stage_pool = std::make_unique<ExpertHostStagePool>(std::move(buffers),
+                                                                         (size_t) I.prefill_host_workers);
+            std::fprintf(stderr, "strata-nemotron: prefill host staging %d workers, %d slots, %.2f MiB total\n",
+                         I.prefill_host_workers, I.prefill_host_slots,
+                         (double) I.prefill_host_slots * I.blob / (1024.0 * 1024.0));
+        }
     }
     for (size_t i = 0; i < I.blocks.size(); ++i)
         if (I.blocks[i].kind == NemotronBlock::Moe) I.moe_block.push_back((int) i);
@@ -2332,7 +2416,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                             int32_t* gidx = I.eg_idx + g.io;
                             if (g.last != SIZE_MAX) {
                                 // its copies, then the compute waits for them
-                                I.pq_copy_until(g.last + 1);
+                                NCK(I.pq_copy_until(g.last + 1));
                                 if (I.pq_copied < g.last + 1) {
                                     err = "the prompt's expert ring is stuck (STRATA_NEMO_RING too small?)";
                                     return false;
@@ -2356,11 +2440,12 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                             if (!f4d) strata::kernels::nemo_dequant_bf16_many_t(X.td, I.eg_ptr + g.po + n, I.eg_dn, n, L, FF, st);
                             // the group's ring blobs are free for the copies behind once the last reader is done: the
                             // expansions above, or the FP4 GEMMs below
-                            auto release = [&]() {
-                                if (g.last == SIZE_MAX) return;
+                            auto release = [&]() -> cudaError_t {
+                                if (g.last == SIZE_MAX) return cudaSuccess;
                                 // its ring blobs are read: free for the copies behind
                                 const size_t ev = I.pev_next++ % I.pev.size();
-                                cudaEventRecord(I.pev[ev], st);
+                                const cudaError_t event_status = cudaEventRecord(I.pev[ev], st);
+                                if (event_status != cudaSuccess) return event_status;
                                 for (int32_t e : g.ex) {
                                     const Impl::PItem& it = I.pq[(size_t) PI[(size_t) e]];
                                     if (it.ring >= 0) {
@@ -2368,9 +2453,9 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                                         I.ring_busy[(size_t) it.ring] = 0;
                                     }
                                 }
-                                I.pq_copy_until(SIZE_MAX);
+                                return I.pq_copy_until(SIZE_MAX);
                             };
-                            if ((!f4u && !f4d) || !gg) release();   // (else: after the GEMMs that read the slots)
+                            if ((!f4u && !f4d) || !gg) NCK(release());   // (else: after the GEMMs that read the slots)
                             const int32_t* gtiles = gidx + (g.to - g.io);
                             const float* gal = (const float*) (gtiles + 3 * g.ntiles);
                             if (f4u) {
@@ -2440,7 +2525,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                                     return false;
                                 }
                             }
-                            if ((f4u || f4d) && gg) release();
+                            if ((f4u || f4d) && gg) NCK(release());
                             if (!lf4d)
                                 strata::kernels::nemo_accum_rows_f64(I.eg_out, gidx + 3 * R, gidx + 3 * R + nseg + 1,
                                                                      gidx + R, gidx + 2 * R, I.w, I.routed_d, nseg, L, st);
@@ -2453,7 +2538,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                         if (T >= I.blind_min && !pskip && lm + 1 < (int) I.moe_block.size() &&
                             I.pq_first[(size_t) lm + 1] == SIZE_MAX) {
                             I.pq_gen(lm + 1, nullptr);
-                            I.pq_copy_until(SIZE_MAX);
+                            NCK(I.pq_copy_until(SIZE_MAX));
                         } else if (ppred && I.pq_first[(size_t) lm + 1] == SIZE_MAX) {
                             // the next layer's predicted misses: largest predicted weight >= pskip_w
                             std::vector<float> mw((size_t) NE, 0.0f);
@@ -2462,7 +2547,7 @@ bool NemoModel::forward(const int32_t* tokens, int64_t n, float* logits_out, std
                             std::vector<uint8_t> want((size_t) NE, 0);
                             for (int64_t e = 0; e < NE; ++e) want[(size_t) e] = mw[(size_t) e] >= I.pskip_w;
                             I.pq_gen(lm + 1, nullptr, &want);
-                            I.pq_copy_until(SIZE_MAX);
+                            NCK(I.pq_copy_until(SIZE_MAX));
                         }
                     } else {
                         std::vector<int32_t> h_idx;
